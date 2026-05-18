@@ -33,10 +33,11 @@ type RedisConfig struct {
 }
 
 type AppConfig struct {
-	Name string
-	Port string
-	Env  string
-	Cors CorsConfig
+	Name          string
+	Port          string
+	Env           string
+	PublicBaseURL string
+	Cors          CorsConfig
 }
 
 type CorsConfig struct {
@@ -70,6 +71,7 @@ func Load() *Config {
 		"REDIS_URL",
 		"GEMINI_API_KEY",
 		"INTENT_CONFIG_PATH",
+		"APP_PUBLIC_BASE_URL",
 	} {
 		_ = viper.BindEnv(key)
 	}
@@ -95,9 +97,10 @@ func Load() *Config {
 
 	return &Config{
 		App: AppConfig{
-			Name: viper.GetString("APP_NAME"),
-			Port: port,
-			Env:  viper.GetString("APP_ENV"),
+			Name:          viper.GetString("APP_NAME"),
+			Port:          port,
+			Env:           viper.GetString("APP_ENV"),
+			PublicBaseURL: viper.GetString("APP_PUBLIC_BASE_URL"),
 			Cors: CorsConfig{
 				AllowOrigins: viper.GetString("APP_CORS_ALLOW_ORIGINS"),
 				AllowMethods: viper.GetString("APP_CORS_ALLOW_METHODS"),

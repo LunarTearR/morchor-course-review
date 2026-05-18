@@ -3,6 +3,19 @@
   "outputDirectory": "dist",
   "installCommand": "npm install",
   "rewrites": [
+    {
+      "source": "/courses/:id(\\d+)",
+      "has": [
+        {
+          "type": "header",
+          "key": "user-agent",
+          "value": ".*(Googlebot|bingbot|Slurp|DuckDuckBot|Baiduspider|YandexBot|Sogou|facebookexternalhit|Twitterbot|LinkedInBot|WhatsApp|TelegramBot|Discordbot|Applebot).*"
+        }
+      ],
+      "destination": "https://service.prerender.io/https://cmu-review-production.up.railway.app/courses/:id"
+    },
+    { "source": "/sitemap.xml", "destination": "https://cmu-review-production.up.railway.app/sitemap.xml" },
+    { "source": "/robots.txt", "destination": "https://cmu-review-production.up.railway.app/robots.txt" },
     { "source": "/(.*)", "destination": "/index.html" }
   ]
 }

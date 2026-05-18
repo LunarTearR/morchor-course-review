@@ -197,11 +197,12 @@ func main() {
 	reviewHandler := handler.NewReviewHandler(createReview, listReviews, listPrograms)
 	facultyHandler := handler.NewFacultyHandler(listFaculties)
 	semanticHandler := handler.NewSemanticSearchHandler(semanticSearch)
+	seoHandler := handler.NewSEOHandler(courseRepo, cfg.App.PublicBaseURL)
 
 	// router
 	r := gin.New()
 	r.Use(gin.Logger())
-	adapthttp.Register(r, reviewHandler, facultyHandler, courseHandler, semanticHandler, cfg.App.Cors)
+	adapthttp.Register(r, reviewHandler, facultyHandler, courseHandler, semanticHandler, seoHandler, cfg.App.Cors)
 
 	// Start background worker AFTER router setup but BEFORE listen, so a
 	// crash during router init doesn't leave a goroutine running with

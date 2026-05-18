@@ -10,6 +10,7 @@ import { ReviewModal } from '@/components/ReviewModal'
 import { AISummaryCard } from '@/components/AISummaryCard'
 import { CourseInsightPanel } from '@/components/CourseInsightPanel'
 import { IconBack, IconPen } from '@/components/Icons'
+import { SEO, siteOrigin } from '@/components/SEO'
 import { useReviewModal } from '@/context/ReviewModalContext'
 import { useDataRefresh } from '@/context/DataRefreshContext'
 
@@ -88,8 +89,38 @@ export function CourseDetailPage() {
   if (courseLoading) return <div className="shell empty-state">กำลังโหลด...</div>
   if (!course) return <div className="shell empty-state" style={{ color: 'var(--accent-rose)' }}>ไม่พบวิชานี้</div>
 
+  const canonicalUrl = `${siteOrigin()}/courses/${course.id}`
+  const seoTitle = `รีวิว ${course.course_id} ${course.name_th} (${course.faculty.name_th}) | morchorCourseReview`
+  const seoDesc = course.review_count > 0
+    ? `รีวิววิชา ${course.course_id} ${course.name_th} — ${course.name_en}. คะแนนเฉลี่ย ${course.avg_rating.toFixed(1)}/5 จาก ${course.review_count} รีวิวจริงจากนักศึกษา มช.`
+    : `รีวิววิชา ${course.course_id} ${course.name_th} — ${course.name_en}. ${course.faculty.name_th}, ${course.credits} หน่วยกิต. ยังรอรีวิวจากนักศึกษา มช.`
+
   return (
     <div className="fade-in">
+      <SEO
+        title={seoTitle}
+        description={seoDesc}
+        canonical={canonicalUrl}
+        jsonLd={buildCourseJsonLd(course, reviews, canonicalUrl)}
+      />
+      <noscript>
+        <h1>{course.course_id} {course.name_th} ({course.name_en})</h1>
+        <p>{course.faculty.name_th} · {course.credits} หน่วยกิต</p>
+        <p>คะแนนเฉลี่ย {course.avg_rating.toFixed(1)} / 5 จาก {course.review_count} รีวิว</p>
+        {course.description && <p>{course.description}</p>}
+        {course.prerequisite && <p>เงื่อนไขที่ต้องผ่านก่อนเรียน: {course.prerequisite}</p>}
+        {course.ai_summary && <section><h2>สรุปรีวิว</h2><p>{course.ai_summary}</p></section>}
+        <h2>รีวิวจากนักศึกษา ({total})</h2>
+        {reviews.map(r => (
+          <article key={r.id}>
+            <h3>รีวิวภาคเรียนที่ {r.semester}/{r.academic_year} · เกรด {r.grade} · {r.rating}/5</h3>
+            {r.professor && <p><strong>อาจารย์:</strong> {r.professor}</p>}
+            {r.program && <p><strong>ภาค:</strong> {r.program}</p>}
+            {r.category && <p><strong>หมวด:</strong> {r.category}</p>}
+            <p>{r.content}</p>
+          </article>
+        ))}
+      </noscript>
       <div className="detail-hero">
         <div className="shell">
           <button
@@ -266,4 +297,62 @@ export function CourseDetailPage() {
       />
     </div>
   )
+}
+
+function buildCourseJsonLd(course: Course, reviews: Review[], url: string) {
+  const courseLd: Record<string, unknown> = {
+    '@context': 'https://schema.org',
+    '@type': 'Course',
+    name: `${course.course_id} ${course.name_th}`,
+    alternateName: course.name_en,
+    description: course.description || `${course.course_id} ${course.name_th} — ${course.name_en}`,
+    courseCode: course.course_id,
+    inLanguage: 'th',
+    provider: {
+      '@type': 'CollegeOrUniversity',
+      name: 'Chiang Mai University',
+      sameAs: 'https://www.cmu.ac.th',
+    },
+    url,
+  }
+  if (course.review_count > 0) {
+    courseLd.aggregateRating = {
+      '@type': 'AggregateRating',
+      ratingValue: Number(course.avg_rating.toFixed(2)),
+      reviewCount: course.review_count,
+      bestRating: 5,
+      worstRating: 1,
+    }
+  }
+  if (reviews.length > 0) {
+    courseLd.review = reviews.slice(0, 20).map(r => {
+      const review: Record<string, unknown> = {
+        '@type': 'Review',
+        reviewRating: {
+          '@type': 'Rating',
+          ratingValue: r.rating,
+          bestRating: 5,
+          worstRating: 1,
+        },
+        author: { '@type': 'Person', name: r.reviewer_name || 'นักศึกษา มช.' },
+        datePublished: r.created_at,
+        reviewBody: r.content,
+      }
+      if (r.professor) review.about = { '@type': 'Person', name: r.professor }
+      return review
+    })
+  }
+
+  const origin = url.replace(/\/courses\/[0-9]+$/, '')
+  const breadcrumb = {
+    '@context': 'https://schema.org',
+    '@type': 'BreadcrumbList',
+    itemListElement: [
+      { '@type': 'ListItem', position: 1, name: 'หน้าแรก', item: `${origin}/` },
+      { '@type': 'ListItem', position: 2, name: 'ค้นหาวิชา', item: `${origin}/search` },
+      { '@type': 'ListItem', position: 3, name: course.course_id, item: url },
+    ],
+  }
+
+  return [courseLd, breadcrumb]
 }

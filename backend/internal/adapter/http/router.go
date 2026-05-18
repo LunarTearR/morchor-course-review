@@ -17,6 +17,7 @@ func Register(
 	facultyHandler *handler.FacultyHandler,
 	courseHandler *handler.CourseHandler,
 	semanticHandler *handler.SemanticSearchHandler,
+	seoHandler *handler.SEOHandler,
 	cors configs.CorsConfig,
 ) {
 	r.Use(middleware.CORS(middleware.CorsConfig{
@@ -31,6 +32,9 @@ func Register(
 	r.GET("/healthz", func(c *gin.Context) {
 		c.Status(http.StatusOK)
 	})
+
+	r.GET("/robots.txt", seoHandler.Robots)
+	r.GET("/sitemap.xml", seoHandler.Sitemap)
 
 	v1 := r.Group("/api/v1")
 	v1.Use(middleware.RateLimit(200, time.Minute))
