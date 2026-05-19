@@ -6,6 +6,7 @@ type Props = {
   canonical?: string
   image?: string
   jsonLd?: object | object[]
+  type?: 'website' | 'article'
 }
 
 const JSONLD_ID = 'seo-jsonld'
@@ -30,7 +31,7 @@ function setLink(rel: string, href: string) {
   el.setAttribute('href', href)
 }
 
-export function SEO({ title, description, canonical, image, jsonLd }: Props) {
+export function SEO({ title, description, canonical, image, jsonLd, type = 'article' }: Props) {
   useEffect(() => {
     const prevTitle = document.title
     document.title = title
@@ -38,7 +39,7 @@ export function SEO({ title, description, canonical, image, jsonLd }: Props) {
     setMeta('name', 'description', description)
     setMeta('property', 'og:title', title)
     setMeta('property', 'og:description', description)
-    setMeta('property', 'og:type', 'article')
+    setMeta('property', 'og:type', type)
     setMeta('name', 'twitter:title', title)
     setMeta('name', 'twitter:description', description)
 
@@ -66,7 +67,7 @@ export function SEO({ title, description, canonical, image, jsonLd }: Props) {
       const stale = document.getElementById(JSONLD_ID)
       if (stale) stale.remove()
     }
-  }, [title, description, canonical, image, JSON.stringify(jsonLd)])
+  }, [title, description, canonical, image, type, JSON.stringify(jsonLd)])
 
   return null
 }

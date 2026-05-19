@@ -8,6 +8,7 @@ import { PawScatter } from '@/components/PawScatter'
 import { IconSearch, IconArrow, IconPen, IconBuilding } from '@/components/Icons'
 import { useReviewModal } from '@/context/ReviewModalContext'
 import { useDataRefresh } from '@/context/DataRefreshContext'
+import { SEO, siteOrigin } from '@/components/SEO'
 
 const FREE_ELECTIVE = 'หมวดวิชาฟรี'
 
@@ -50,8 +51,59 @@ export function HomePage() {
     if (e.key === 'Enter') goDiscover(vibeQuery)
   }
 
+  const origin = siteOrigin() || 'https://morchorcoursereview.com'
+
   return (
     <div className="fade-in">
+      <SEO
+        type="website"
+        title="MorchorCourseReview — รีวิววิชาเรียน มช. (CMU) รีวิวตัวฟรี วิชาเลือกเสรี"
+        description="MorchorCourseReview (มอชอ คอร์สรีวิว) รวมรีวิววิชาเรียนมหาวิทยาลัยเชียงใหม่ (มช. / CMU) จากนักศึกษาจริง รีวิวตัวฟรี วิชาเลือกเสรี วิชาบังคับ พร้อมคะแนนอาจารย์ การให้เกรด ความยากของวิชา"
+        canonical={`${origin}/`}
+        jsonLd={[
+          {
+            '@context': 'https://schema.org',
+            '@type': 'WebSite',
+            name: 'MorchorCourseReview',
+            alternateName: ['มช คอร์สรีวิว', 'รีวิววิชา มช', 'morchorCourseReview', 'MoChor Course Review'],
+            url: `${origin}/`,
+            inLanguage: 'th',
+            description: 'รวมรีวิววิชาเรียนมหาวิทยาลัยเชียงใหม่ (มช. / CMU) จากนักศึกษาจริง',
+            potentialAction: {
+              '@type': 'SearchAction',
+              target: `${origin}/search?q={search_term_string}`,
+              'query-input': 'required name=search_term_string',
+            },
+          },
+          {
+            '@context': 'https://schema.org',
+            '@type': 'Organization',
+            name: 'MorchorCourseReview',
+            alternateName: 'มช คอร์สรีวิว',
+            url: `${origin}/`,
+            logo: `${origin}/book-open-solid-full.svg`,
+          },
+        ]}
+      />
+      <noscript>
+        <div style={{ position: 'absolute', left: -9999, top: -9999, width: 1, height: 1, overflow: 'hidden' }}>
+          <h1>MorchorCourseReview — รีวิววิชาเรียน มหาวิทยาลัยเชียงใหม่ (มช. / CMU)</h1>
+          <p>
+            MorchorCourseReview (มช คอร์สรีวิว) เว็บไซต์รวมรีวิววิชาเรียนของมหาวิทยาลัยเชียงใหม่ (มช. / CMU)
+            จากนักศึกษาจริง ครอบคลุมรีวิวตัวฟรี รีวิววิชาเลือกเสรี รีวิววิชาบังคับ รีวิววิชาโท
+            พร้อมคะแนนอาจารย์ การให้เกรด และความยากของวิชา ก่อนตัดสินใจลงทะเบียนเรียน
+          </p>
+          <ul>
+            <li>รีวิววิชา มช</li>
+            <li>รีวิววิชาเรียน มช</li>
+            <li>รีวิวตัวฟรี มช</li>
+            <li>รีวิววิชาเลือกเสรี มช</li>
+            <li>รีวิวอาจารย์ มช</li>
+            <li>รีวิว CMU</li>
+            <li>Chiang Mai University course review</li>
+          </ul>
+        </div>
+      </noscript>
       <section className="hero">
         <div className="hero-bg" />
         <PawScatter count={2} seed={40} sizeMin={380} sizeMax={620} />

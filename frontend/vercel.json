@@ -12,7 +12,7 @@
           "value": ".*(Googlebot|bingbot|Slurp|DuckDuckBot|Baiduspider|YandexBot|Sogou|facebookexternalhit|Twitterbot|LinkedInBot|WhatsApp|TelegramBot|Discordbot|Applebot).*"
         }
       ],
-      "destination": "https://service.prerender.io/https://cmu-review-production.up.railway.app/courses/:id"
+      "destination": "https://service.prerender.io/https://morchorcoursereview.com/courses/:id"
     },
     { "source": "/sitemap.xml", "destination": "https://cmu-review-production.up.railway.app/sitemap.xml" },
     { "source": "/robots.txt", "destination": "https://cmu-review-production.up.railway.app/robots.txt" },
