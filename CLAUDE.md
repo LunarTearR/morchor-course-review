@@ -81,10 +81,14 @@ backend/
         dto/                        # request/response structs (separate from entities)
         router.go                   # registers all routes on *gin.Engine
       repository/postgres/          # implements domain/repository via pgx
-      cache/                        # Redis adapter (faculty list)
+      cache/                        # Redis adapter (faculty list + AI query embeddings)
       spamcheck/                    # honeypot, rate_limiter, content_validator
       aisummary/                    # Gemini REST client implementing port.SummaryGenerator
-  migrations/                       # golang-migrate SQL (000001–000008)
+      aiembed/                      # Gemini embedContent REST client implementing port.EmbeddingGenerator
+      intent/                       # JSON-driven intent mapper (configs/intent.json) for vibe-query routing
+      worker/                       # EmbeddingWorker — background goroutine claims embedding queue + rebuilds vectors
+    ai/                             # EmbeddingService (cached wrapper) + IntentRouter + QueryPreprocessor + IntentClassifier
+  migrations/                       # golang-migrate SQL (000001–000010)
   scripts/                          # SeedFaculties function
 ```
 
@@ -92,11 +96,15 @@ backend/
 
 ```
 GET  /healthz
-GET  /api/v1/faculties                ?  (Redis-cached)
-GET  /api/v1/programs                 ? returns distinct reviews.program values: {"data": ["ภาคปกติ", ...]}
-GET  /api/v1/courses                  ?search=&faculty=&credits=&category=&program=&sort=&page=&limit=
+GET  /robots.txt                       SEO; outside /api/v1, served by backend (SEOHandler.Robots)
+GET  /sitemap.xml                      SEO; outside /api/v1, served by backend (SEOHandler.Sitemap)
+GET  /api/v1/faculties                 (Redis-cached)
+GET  /api/v1/programs                  distinct reviews.program values: {"data": ["ภาคปกติ", ...]}
+GET  /api/v1/courses                   ?search=&faculty=&credits=&category=&program=&sort=&page=&limit=
 POST /api/v1/courses
+GET  /api/v1/courses/semantic-search   ?q=… vibe search; intent router → embed (cached) → vector search
 GET  /api/v1/courses/:id
+GET  /api/v1/courses/:id/insights      tag aggregates + tag-overlap counts (powers InsightCheckboxes UI)
 GET  /api/v1/courses/:id/reviews
 POST /api/v1/courses/:id/reviews
 ```
@@ -149,6 +157,35 @@ Pipeline inside `Generate`:
 
 Config: `GEMINI_API_KEY`, `GEMINI_MODEL` (default `gemini-3-flash-lite`), `GEMINI_TIMEOUT_SECONDS`. Feature self-disables when key is empty (`summaryGen = nil`); all summary code paths no-op.
 
+**Semantic ("vibe") Search**: `/api/v1/courses/semantic-search?q=…` matches free-form Thai phrases ("งานน้อย ไม่สอบ", "เกรดดี อาจารย์น่ารัก") to courses by embedding similarity over per-course review vectors.
+
+Two-stage pipeline (`usecase/course/semantic_search_courses.go`):
+1. **Intent Router** (Stage A, microseconds, no Gemini): `ai.NewIntentRouter` wraps `QueryPreprocessor + IntentClassifier + IntentMapper`. Classifies query as `FILTER` / `KEYWORD` / `SEMANTIC`. FILTER + KEYWORD short-circuit to existing course-list SQL — no embed call.
+2. **Embedding** (Stage B, on SEMANTIC only): `port.EmbeddingGenerator.Generate(query)` → 768-dim vector. Wrapped by `ai.NewEmbeddingService` (L1 LRU cap 2048 + optional Redis L2 w/ 30-day TTL + `QueryPreprocessor` canonical key). Identical queries collapse to one paid call.
+3. **Vector search**: `reviewEmbeddingRepo.SearchCourses(ctx, vec, opts)` ranks courses by cosine/dot product over the per-review embedding column.
+
+Intent vocabulary loaded from `configs/intent.json` (Viper key `INTENT_CONFIG_PATH`). Missing file is **non-fatal** — mapper degrades to no-op so semantic search still works (router always returns SEMANTIC).
+
+Embedding write path is **decoupled from review insert**:
+- `POST /courses/:id/reviews` →  `CreateReview.Execute`  →  `embeddingQueueRepo.Enqueue(courseID)` (sub-ms, sync, PK on course_id + ON CONFLICT DO NOTHING → coalesces bursts).
+- `EmbeddingWorker` (background, 20s interval, batch 50) → `ClaimBatch` → `RebuildCourseEmbeddings.Execute(courseID)` → embeds every visible review for that course via the **raw** `aiembed.GeminiEmbedClient` (no cache — review text is unique per row) → persists to `reviews.embedding` BYTEA.
+
+Two embed clients exist on purpose:
+- `rawEmbedGen` — used by worker (writes). Cache hits never happen for unique review text.
+- `queryEmbedGen` — used by live search (reads). Cache hits collapse paid calls across users.
+
+Feature self-disables when `GEMINI_API_KEY` is empty (`rawEmbedGen = nil`, `queryEmbedGen = nil`, semantic-search handler returns empty result set).
+
+**Course Insights**: `GET /api/v1/courses/:id/insights` returns:
+1. tag aggregates — count per `insight_tag` value across visible reviews for this course (`AggregateInsightTags`).
+2. tag-overlap counts — given a selected tag subset, how many reviews contain all selected tags (`CountByTagOverlap`).
+
+Powers the `InsightCheckboxes` UI on `CourseDetailPage` — users toggle vibe tags ("งานน้อย", "เกรดดี"), filter the review list locally, and see overlap counts update without re-fetching reviews. Tags stored in `reviews.insight_tags TEXT[]` (migration `000006`).
+
+**SEO**: `SEOHandler` (`internal/adapter/http/handler/seo_handler.go`) serves `/robots.txt` + `/sitemap.xml` directly on the gin router (outside `/api/v1`). Sitemap calls `courses.List(ctx, CourseListOpts{Limit: 5000, SortBy: "code"})` and builds urlset XML with static routes + every course URL. Base URL resolution chain: `cfg.App.PublicBaseURL` (`APP_PUBLIC_BASE_URL` env) → `X-Forwarded-Proto`/`X-Forwarded-Host` headers → fallback. Cache-Control: 86400 (robots), 3600 (sitemap).
+
+Production: Vercel rewrites `/sitemap.xml` and `/robots.txt` to the Railway backend (`vercel.json`); nginx in the Docker prod stack proxies them via `location = /sitemap.xml` / `location = /robots.txt` blocks. The frontend SPA also has a UA-gated Prerender route on `/courses/:id` for crawler-rendered HTML (`nginx.conf` `$is_seo_bot` map + Vercel `has: user-agent` rewrite to `https://service.prerender.io/...`).
+
 **Dedup constraint**: Unique index on `(course_id, ip_hash, academic_year, semester)` enforced at DB level.
 
 **Actor middleware**: Computes `sha256(ip:ua)` and stores as `anonymousActor` in gin context. `ActorFromContext(c)` always returns a non-nil `port.Actor`.
@@ -193,6 +230,8 @@ Migrations (sequential, all reflect actual on-disk files):
 - `000006` — adds `insight_tags TEXT[] NOT NULL DEFAULT '{}'` to reviews
 - `000007` — adds `ai_summary TEXT NOT NULL DEFAULT ''` to courses
 - `000008` — adds `ai_summary_review_count INT`, `ai_summary_last_review_id BIGINT` to courses
+- `000009` — adds `embedding BYTEA` to reviews (per-review vector for semantic search)
+- `000010` — creates `embedding_queue` table (PK on course_id, used to coalesce embed rebuilds)
 
 **Down migrations are destructive** — `*.down.sql` files run real `DROP TABLE` / `DROP COLUMN` statements. Never run `make migrate-down` on prod. Fix-forward pattern: any schema change in prod = new `00000N_*` migration. Down migrations exist for dev/CI resets only.
 
@@ -230,18 +269,22 @@ frontend/src/
     DataRefreshContext.tsx    # coursesV / reviewsV version counters + bump(key)
     ReviewModalContext.tsx    # global review modal w/ open({courseId?, onSuccess?})
   pages/
-    HomePage.tsx              # hero search, top-rated, faculty grid, CTA banner  →  /
-    CourseListPage.tsx        # filter drawer + grid/list density + sort segment   →  /search
-    CourseDetailPage.tsx      # hero + 2-col layout + sticky stats sidebar         →  /courses/:id
-    CreateCoursePage.tsx      # sectioned form w/ external CMU links              →  /courses/new
+    HomePage.tsx              # hero search + vibe-search card, top-rated, faculty grid, CTA  →  /
+    CourseListPage.tsx        # filter drawer + grid/list density + sort segment              →  /search
+    DiscoverPage.tsx          # semantic ("vibe") search results — hits /courses/semantic-search → /discover
+    CourseDetailPage.tsx      # hero + 2-col + sticky stats sidebar + AI summary + insights   →  /courses/:id
+    CreateCoursePage.tsx      # sectioned form w/ external CMU links                          →  /courses/new
   components/
     Layout.tsx                # sticky lavender nav + dark mode toggle + footer
     Icons.tsx                 # SVG icon set (Heart, Search, Pen, Filter, Menu, ...)
+    SEO.tsx                   # imperative head/meta + JSON-LD injector via useEffect (+ siteOrigin() helper)
     PawRating.tsx             # FA-paw rating — 4 toes + pad. Display = fractional fingers; input = whole-paw click
-    PawScatter.tsx             # deterministic decorative paw watermarks (seeded, anti-overlap)
+    PawScatter.tsx            # deterministic decorative paw watermarks (seeded, anti-overlap)
     CourseCard.tsx            # design-spec .course-card (renders PawRating)
     CourseRow.tsx             # compact list density variant (renders PawRating)
     CourseFilterPanel.tsx     # extracted filter aside (variant: inline | drawer)
+    CourseInsightPanel.tsx    # course-detail right-column panel rendering insight tag aggregates
+    InsightCheckboxes.tsx     # selectable vibe-tag chip group used inside CourseInsightPanel
     ReviewCard.tsx            # .review block w/ avatar + grade-color tags + clickable
     ReviewModal.tsx           # full review detail (portal, ESC/backdrop close, scroll lock)
     ReviewForm.tsx            # sectioned form, paw-rating input, char counter
@@ -263,10 +306,20 @@ In dev, Vite proxies `/api/v1` to the backend (`vite.config.ts`). In production,
 |-------|------|
 | `/` | HomePage |
 | `/search` | CourseListPage |
+| `/discover` | DiscoverPage (semantic "vibe" search) |
 | `/courses/new` | CreateCoursePage |
 | `/courses/:id` | CourseDetailPage |
 
 No `/reviews/new` — review submission is a global modal via `ReviewModalContext`.
+
+### SEO
+
+- `index.html` carries baseline `<title>`, `description`, `keywords`, canonical, OG, Twitter Card, and inline JSON-LD (`WebSite` w/ `alternateName` + `SearchAction`, `Organization`). Inline JSON-LD = visible to non-JS crawlers.
+- `components/SEO.tsx` exports `<SEO>` (imperative `useEffect`-based head/meta + JSON-LD injector) and `siteOrigin()` (reads `VITE_PUBLIC_BASE_URL` env; falls back to `window.location.origin`). `<SEO type="website" | "article" />` controls `og:type` (default `article`).
+- `HomePage` renders `<SEO>` (WebSite + Organization JSON-LD) + an offscreen `<noscript>` block (absolute, `left:-9999px`) with brand H1 + Thai keyword list. UI unchanged.
+- `CourseDetailPage` renders `<SEO>` w/ dynamic title `รีวิว ${course_id} ${name_th} (${faculty}) | morchorCourseReview` + `Course` + `AggregateRating` (when `review_count > 0`) + `Review[]` (slice 20) + `BreadcrumbList` JSON-LD, plus offscreen `<noscript>` w/ H1 + review text for non-JS crawlers.
+- Vercel (`vercel.json`) and prod nginx (`nginx.conf`) both UA-gate `/courses/:id` for bots → `https://service.prerender.io/<site>/courses/:id` so crawlers receive fully-rendered HTML. Token placeholder in `nginx.conf` (`YOUR_PRERENDER_TOKEN`) — Vercel route uses the public endpoint (no token needed there).
+- Env: set `VITE_PUBLIC_BASE_URL=https://morchorcoursereview.com` on Vercel and `APP_PUBLIC_BASE_URL=https://morchorcoursereview.com` on Railway for absolute URLs in canonicals + sitemap.
 
 ### React Context patterns
 

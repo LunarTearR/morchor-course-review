@@ -203,6 +203,25 @@ type CourseRepository interface {
 type FacultyRepository interface {
     ListAll(ctx context.Context) ([]entity.Faculty, error)
 }
+
+// internal/domain/repository/review_embedding_repository.go
+// Per-review vector storage + vector-similarity search across courses.
+// Implemented on top of reviews.embedding BYTEA (migration 000009).
+type ReviewEmbeddingRepository interface {
+    UpsertForReview(ctx context.Context, reviewID int64, vec []float32) error
+    DeleteByCourse(ctx context.Context, courseID int) error
+    ListByCourse(ctx context.Context, courseID int) ([]ReviewEmbedding, error)
+    SearchCourses(ctx context.Context, vec []float32, opts SearchOpts) ([]CourseScore, error)
+}
+
+// internal/domain/repository/embedding_queue_repository.go
+// Coalesces embedding-rebuild work. PK on course_id + ON CONFLICT DO NOTHING
+// means N back-to-back reviews on the same course → 1 row.
+type EmbeddingQueueRepository interface {
+    Enqueue(ctx context.Context, courseID int) error
+    ClaimBatch(ctx context.Context, n int) ([]int, error)
+    Ack(ctx context.Context, courseIDs []int) error
+}
 ```
 
 Rules:
@@ -278,6 +297,17 @@ type Actor interface {
 // not on the Gemini client directly.
 type SummaryGenerator interface {
     Generate(ctx context.Context, prompt string) (string, error)
+}
+
+// internal/usecase/port/embedding_port.go
+//
+// EmbeddingGenerator — implemented by adapter/aiembed.GeminiEmbedClient.
+// Two instances exist in cmd/main.go:
+//   rawEmbedGen   — used by the offline EmbeddingWorker (review text, unique per row → no cache).
+//   queryEmbedGen — wrapped by ai.EmbeddingService (LRU L1 + Redis L2 + canonical key)
+//                   used by the live semantic-search path (repeated queries → cache wins).
+type EmbeddingGenerator interface {
+    Generate(ctx context.Context, text string) ([]float32, error)
 }
 ```
 
@@ -400,24 +430,32 @@ func (h *ReviewHandler) Create(c *gin.Context) {
 ```go
 // internal/adapter/http/router.go
 func Register(r *gin.Engine,
-    reviewHandler  *handler.ReviewHandler,
-    facultyHandler *handler.FacultyHandler,
-    courseHandler  *handler.CourseHandler,
+    reviewHandler   *handler.ReviewHandler,
+    facultyHandler  *handler.FacultyHandler,
+    courseHandler   *handler.CourseHandler,
+    semanticHandler *handler.SemanticSearchHandler,
+    seoHandler      *handler.SEOHandler,
     cors configs.CorsConfig,
 ) {
     r.Use(middleware.CORS(cfg), middleware.Recovery(), middleware.RequestID(), middleware.Actor())
     r.GET("/healthz", ...)
 
+    // SEO — outside /api/v1
+    r.GET("/robots.txt",  seoHandler.Robots)
+    r.GET("/sitemap.xml", seoHandler.Sitemap)
+
     v1 := r.Group("/api/v1")
     v1.Use(middleware.RateLimit(200, time.Minute))
 
-    v1.GET("/courses",              courseHandler.List)
-    v1.POST("/courses",             courseHandler.Create)
-    v1.GET("/courses/:id",          courseHandler.Get)
-    v1.GET("/courses/:id/reviews",  reviewHandler.List)
-    v1.POST("/courses/:id/reviews", reviewHandler.Create)
-    v1.GET("/faculties",            facultyHandler.List)
-    v1.GET("/programs",             reviewHandler.ListPrograms)
+    v1.GET("/courses",                  courseHandler.List)
+    v1.POST("/courses",                 courseHandler.Create)
+    v1.GET("/courses/semantic-search",  semanticHandler.Search)
+    v1.GET("/courses/:id",              courseHandler.Get)
+    v1.GET("/courses/:id/insights",     courseHandler.Insights)
+    v1.GET("/courses/:id/reviews",      reviewHandler.List)
+    v1.POST("/courses/:id/reviews",     reviewHandler.Create)
+    v1.GET("/faculties",                facultyHandler.List)
+    v1.GET("/programs",                 reviewHandler.ListPrograms)
 }
 ```
 
@@ -561,10 +599,11 @@ DB connection resolved by `resolveDBURL()`:
   <ReviewModalProvider>
     <Layout>
       <Routes>
-        <Route path="/" element={<HomePage />} />
-        <Route path="/search" element={<CourseListPage />} />
-        <Route path="/courses/new" element={<CreateCoursePage />} />
-        <Route path="/courses/:id" element={<CourseDetailPage />} />
+        <Route path="/"             element={<HomePage />} />
+        <Route path="/search"       element={<CourseListPage />} />
+        <Route path="/discover"     element={<DiscoverPage />} />
+        <Route path="/courses/new"  element={<CreateCoursePage />} />
+        <Route path="/courses/:id"  element={<CourseDetailPage />} />
       </Routes>
     </Layout>
   </ReviewModalProvider>
@@ -572,6 +611,7 @@ DB connection resolved by `resolveDBURL()`:
 ```
 
 No `/reviews/new` route — review submission is a global modal.
+`/discover` powers the vibe-search results page; HomePage's vibe-search card navigates here via `navigate('/discover?q=…')`.
 
 ### DataRefreshContext
 
@@ -854,3 +894,145 @@ When adding a mutation that affects another page's data:
 1. After the mutation succeeds, call `bump('courses')` or `bump('reviews')` from `useDataRefresh()`.
 2. Subscribers (any page that includes the version counter in its fetch `useEffect` deps) automatically refetch.
 3. For instant feedback on the same page, also do an optimistic local state update before the bump.
+
+---
+
+## 13. Semantic ("Vibe") Search
+
+Goal: free-form Thai phrases → relevant courses. Pipeline never blocks a review insert and never re-embeds review text at request time.
+
+### Components (all in `internal/`)
+
+- `adapter/aiembed/gemini_embed.go` — `GeminiEmbedClient` implements `port.EmbeddingGenerator` against `https://generativelanguage.googleapis.com/v1beta/models/{model}:embedContent`. Model default: `gemini-embedding-001`, 768 dims.
+- `ai/embedding_service.go` — `EmbeddingService` wraps an upstream `EmbeddingGenerator` with L1 LRU (`MemCapacity=2048`) + optional Redis L2 (`SharedCache`, 30-day TTL) + `QueryPreprocessor` for canonical keys. Cache key prefix: `emb:q:v1:<model>:<dims>:`.
+- `ai/intent_router.go` — `IntentRouter` = `QueryPreprocessor + IntentClassifier + IntentMapper`. Returns `(intent, filterHints, normalizedQuery)` in microseconds. Classifies FILTER / KEYWORD / SEMANTIC.
+- `adapter/intent/file_loader.go` — `LoadFromFile(path)` reads `configs/intent.json`. Missing file ≠ fatal; mapper degrades to no-op (router always returns SEMANTIC).
+- `adapter/repository/postgres/review_embedding_repo.go` — `SearchCourses(ctx, vec, opts)` ranks via cosine/dot similarity over `reviews.embedding`.
+- `adapter/repository/postgres/embedding_queue_repo.go` — PK on `course_id` + `ON CONFLICT DO NOTHING` collapses bursts; `ClaimBatch(n)` uses `FOR UPDATE SKIP LOCKED`.
+- `adapter/worker/embedding_worker.go` — background goroutine. `Start()` ticks every `Interval` (default 20s), claims `BatchSize` (50), calls `RebuildCourseEmbeddings.Execute(courseID)` w/ `PerJobTimeout` (60s). `Stop(ctx)` joins on shutdown.
+- `usecase/course/rebuild_course_embeddings.go` — re-embeds all visible reviews for a course via the **raw** embed client, writes via `UpsertForReview`.
+- `usecase/course/semantic_search_courses.go` — entry point used by `SemanticSearchHandler`. `.WithRouter(intentRouter)` enables Stage A short-circuit.
+
+### Wiring contract (cmd/main.go)
+
+```go
+if cfg.Gemini.APIKey != "" {
+    rawEmbedGen = aiembed.NewGeminiEmbedClient(...)
+    queryEmbedGen = ai.NewEmbeddingService(ai.EmbeddingServiceConfig{
+        Upstream: rawEmbedGen, SharedCache: sharedCache,
+        TTL: 30 * 24 * time.Hour, MemCapacity: 2048,
+        KeyPrefix: "emb:q:v1:gemini-embedding-001:768:",
+    })
+}
+intentMapper, _ := intent.LoadFromFile(cfg.Intent.ConfigPath)  // non-fatal on miss
+intentRouter := ai.NewIntentRouter(ai.NewQueryPreprocessor(), ai.NewIntentClassifier(intentMapper), intentMapper)
+semanticSearch := courseuc.NewSemanticSearchCourses(reviewEmbedRepo, courseRepo, queryEmbedGen, intentMapper).
+    WithRouter(intentRouter)
+
+rebuildCourseEmbed := courseuc.NewRebuildCourseEmbeddings(reviewEmbedRepo, rawEmbedGen)
+embedWorker := worker.NewEmbeddingWorker(embeddingQueueRepo, rebuildCourseEmbed, worker.Config{
+    Interval: 20 * time.Second, BatchSize: 50, PerJobTimeout: 60 * time.Second,
+})
+
+createReview := reviewuc.NewCreateReview(reviewRepo, courseRepo, spamPipeline).
+    WithSummaryRegenerator(generateSummary).
+    WithEmbedEnqueuer(embeddingQueueRepo)   // sub-ms sync enqueue on insert
+```
+
+`embedWorker.Start()` runs **after** router registration but **before** `srv.ListenAndServe()`. `embedWorker.Stop(ctx)` runs **before** `srv.Shutdown(ctx)` so in-flight rebuilds finish (or hit their PerJobTimeout) while HTTP keeps draining.
+
+### Two embed clients — why both
+
+| Client | Used by | Why no/yes cache |
+|--------|---------|------------------|
+| `rawEmbedGen` | `EmbeddingWorker` (writes) | Review text is unique per row → cache hits never happen → wrapper would be pure overhead |
+| `queryEmbedGen` | live `/semantic-search` (reads) | Queries repeat across users → LRU + Redis collapse paid calls |
+
+Don't swap them. Don't wrap the worker client.
+
+### Disabled state
+
+Empty `GEMINI_API_KEY` → both clients `nil` → handler returns empty result, worker still runs but `RebuildCourseEmbeddings` no-ops gracefully (check generator non-nil first).
+
+---
+
+## 14. Course Insights (Vibe Tags)
+
+`reviews.insight_tags TEXT[]` (migration `000006`). Submission UI on `ReviewForm` lets reviewer pick predefined chips; values stored verbatim.
+
+Two repo methods power the detail page:
+
+```go
+AggregateInsightTags(ctx, courseID) ([]TagCount, error)   // GROUP BY tag, COUNT(*), unnest
+CountByTagOverlap(ctx, courseID, tags []string) (int, error)  // reviews containing ALL selected tags
+```
+
+`GET /api/v1/courses/:id/insights` returns both aggregate counts and a baseline `total`. Frontend `CourseInsightPanel` + `InsightCheckboxes` use the aggregates to render selectable chips and update overlap counts on selection.
+
+---
+
+## 15. SEO
+
+### Backend
+
+`internal/adapter/http/handler/seo_handler.go` registers on the root router (not `/api/v1`):
+
+- `GET /robots.txt` — `User-agent: *`, `Disallow: /api/`, `Sitemap: <base>/sitemap.xml`. `Cache-Control: public, max-age=86400`.
+- `GET /sitemap.xml` — `courses.List(CourseListOpts{Limit: 5000, SortBy: "code"})` → urlset XML w/ static routes + `<base>/courses/<id>` per row. `Cache-Control: public, max-age=3600`.
+
+Base URL resolution: `cfg.App.PublicBaseURL` (`APP_PUBLIC_BASE_URL`) → `X-Forwarded-Proto://X-Forwarded-Host` → empty. Always set `APP_PUBLIC_BASE_URL` in prod.
+
+### Frontend
+
+`frontend/index.html` is the crawler entry point — bots that don't execute JS only see this file:
+
+- `<title>`, `<meta description>`, `<meta keywords>`, `<link rel="canonical">`.
+- OG (`og:site_name`, `og:type=website`, `og:locale=th_TH`, `og:title`, `og:description`, `og:url`).
+- Twitter Card.
+- Inline `<script type="application/ld+json">` — `WebSite` w/ `alternateName` + `SearchAction`, `Organization` w/ logo.
+
+`frontend/src/components/SEO.tsx`:
+
+```ts
+<SEO
+  type="website" | "article"   // default 'article'
+  title="…" description="…"
+  canonical={`${siteOrigin()}/path`}
+  image="…"
+  jsonLd={ /* object | object[] */ }
+/>
+```
+
+`useEffect` writes `<title>` + `meta[name|property]` + `link[rel=canonical]` + `<script id="seo-jsonld">`. Cleanup restores prev title and removes the script on unmount. `siteOrigin()` reads `VITE_PUBLIC_BASE_URL` env (Vite static replacement at build) and falls back to `window.location.origin`.
+
+Pattern for content pages:
+
+```tsx
+<SEO
+  type="article"
+  title={`รีวิว ${course.course_id} ${course.name_th} (${course.faculty.name_th}) | morchorCourseReview`}
+  description={course.description.slice(0, 160)}
+  canonical={`${siteOrigin()}/courses/${course.id}`}
+  jsonLd={buildCourseJsonLd(course, reviews, `${siteOrigin()}/courses/${course.id}`)}
+/>
+<noscript>
+  <div style={{ position: 'absolute', left: -9999, top: -9999, width: 1, height: 1, overflow: 'hidden' }}>
+    <h1>…</h1>
+    {/* review excerpts, brand text, keywords */}
+  </div>
+</noscript>
+```
+
+`<noscript>` is offscreen so it never affects layout but is still in the DOM for crawlers.
+
+### Crawler rendering (Prerender.io)
+
+Vercel (`vercel.json`) uses a `has: [{type:"header", key:"user-agent", value:".*(Googlebot|…)"}]` matcher to rewrite `/courses/:id(\\d+)` → `https://service.prerender.io/https://morchorcoursereview.com/courses/:id`. Prerender returns a fully-rendered HTML snapshot to bots. Real users hit the SPA normally.
+
+Prod-stack nginx mirrors this via `map $http_user_agent $is_seo_bot` + `location ~ ^/courses/[0-9]+$` with `proxy_pass https://service.prerender.io/$scheme://$host$request_uri`. Token placeholder lives in `nginx.conf` (`YOUR_PRERENDER_TOKEN`) — Vercel route uses the public endpoint without a token, but rate limits apply.
+
+Both stacks also proxy `/sitemap.xml` + `/robots.txt` to the backend so they're served from the same origin as the frontend (`<base>/sitemap.xml` resolves against `morchorcoursereview.com`, not the Railway hostname).
+
+### Required manual steps after deploy
+
+Google Search Console → add property `morchorcoursereview.com` → verify (DNS TXT) → Sitemaps tab → submit `sitemap.xml` → URL Inspection → request indexing on homepage + a handful of course URLs. Then Bing Webmaster Tools, same flow. SEO tags alone don't trigger indexing — submission is required. First indexing takes 3–14 days.
